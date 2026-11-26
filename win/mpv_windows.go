@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ const mpvPackageID = "mpv-player.mpv-CI.MSVC"
 const mpvInstallPage = "https://mpv.io/installation/"
 
 var mpvBinary string
+var reader = bufio.NewReader(os.Stdin)
 
 func findMPV() string {
 	if custom := strings.TrimSpace(os.Getenv("MPV_PATH")); custom != "" {

@@ -1,0 +1,668 @@
+package main
+
+import (
+	"fmt"
+	"sort"
+
+	hdrezka "github.com/n0madic/go-hdrezka"
+)
+
+type screen string
+
+const (
+	screenMain         screen = "main"
+	screenSearch       screen = "search"
+	screenResults      screen = "results"
+	screenTranslation  screen = "translation"
+	screenSeason       screen = "season"
+	screenEpisode      screen = "episode"
+	screenSession      screen = "session"
+	screenHistoryTitle screen = "history-title"
+	screenHistoryVoice screen = "history-voice"
+	screenHistoryEp    screen = "history-episode"
+)
+
+type app struct {
+	client             *hdrezka.HDRezka
+	ui                 *terminalUI
+	screen             screen
+	stack              []screen
+	selected           map[screen]int
+	query              string
+	results            []*hdrezka.CoverItem
+	video              *hdrezka.Video
+	titleURL           string
+	titleName          string
+	translation        *hdrezka.Translation
+	episodes           hdrezka.Episodes
+	season             int
+	episode            int
+	resumeFrom         string
+	episodeFromSession bool
+	historyTitle       *TitleRecord
+	historyVoice       *TranslationRecord
+}
+
+func runApp(client *hdrezka.HDRezka) {
+	a := &app{
+		client:   client,
+		ui:       newTerminalUI(),
+		screen:   screenMain,
+		selected: make(map[screen]int),
+	}
+	for {
+		var err error
+		switch a.screen {
+		case screenMain:
+			err = a.mainMenu()
+		case screenSearch:
+			err = a.search()
+		case screenResults:
+			err = a.searchResults()
+		case screenTranslation:
+			err = a.chooseTranslation()
+		case screenSeason:
+			err = a.chooseSeason()
+		case screenEpisode:
+			err = a.chooseEpisode()
+		case screenSession:
+			err = a.session()
+		case screenHistoryTitle:
+			err = a.historyTitles()
+		case screenHistoryVoice:
+			err = a.historyVoices()
+		case screenHistoryEp:
+			err = a.historyEpisodes()
+		}
+		if err != nil {
+			if !isInputEnd(err) {
+				fmt.Printf("\nОшибка терминала: %v\n", err)
+			}
+			return
+		}
+	}
+}
+
+func (a *app) push(next screen) {
+	a.stack = append(a.stack, a.screen)
+	a.screen = next
+}
+
+func (a *app) back() {
+	if len(a.stack) == 0 {
+		a.screen = screenMain
+		return
+	}
+	a.screen = a.stack[len(a.stack)-1]
+	a.stack = a.stack[:len(a.stack)-1]
+}
+
+func (a *app) choose(title, context string, options []string) (int, bool, error) {
+	index, back, err := a.ui.choose(title, context, options, a.selected[a.screen])
+	if err == nil && !back {
+		a.selected[a.screen] = index
+	}
+	return index, back, err
+}
+
+func (a *app) mainMenu() error {
+	options := []string{"Поиск", "История"}
+	if appHistory.LastWatched != nil {
+		options = append(options, "Продолжить последний просмотр")
+	}
+	options = append(options, "Выход")
+	index, back, err := a.choose("Главное меню", "↑/↓ для выбора пункта", options)
+	if err != nil || back {
+		return errQuit
+	}
+	switch options[index] {
+	case "Поиск":
+		a.push(screenSearch)
+	case "История":
+		if len(appHistory.Titles) == 0 {
+			a.ui.notice = "История пока пуста."
+		} else {
+			a.push(screenHistoryTitle)
+		}
+	case "Продолжить последний просмотр":
+		lw := appHistory.LastWatched
+		if lw == nil || appHistory.Titles[lw.URL] == nil {
+			a.ui.notice = "Последний просмотр не найден в истории."
+			break
+		}
+		if a.loadSession(lw.URL, appHistory.Titles[lw.URL].TitleName, lw.Translation, lw.Season, lw.Episode) {
+			a.push(screenSession)
+		}
+	default:
+		return errQuit
+	}
+	return nil
+}
+
+func (a *app) search() error {
+	query, back, err := a.ui.askText("Поиск", "Введите название фильма или сериала", a.query)
+	if err != nil {
+		return err
+	}
+	if back {
+		a.back()
+		return nil
+	}
+	a.query = query
+	a.ui.loading("Ищу «" + query + "»…")
+	results, err := a.client.Search(query, 20)
+	if err != nil {
+		a.ui.notice = "Ошибка поиска: " + err.Error()
+		return nil
+	}
+	if len(results) == 0 {
+		a.ui.notice = "Ничего не найдено. Измените запрос."
+		return nil
+	}
+	a.results = results
+	a.selected[screenResults] = 0
+	a.push(screenResults)
+	return nil
+}
+
+func (a *app) searchResults() error {
+	options := make([]string, len(a.results))
+	for i, result := range a.results {
+		options[i] = result.Title
+	}
+	index, back, err := a.choose("Результаты", "Поиск: "+a.query, options)
+	if err != nil {
+		return err
+	}
+	if back {
+		a.back()
+		return nil
+	}
+	result := a.results[index]
+	if !a.loadVideo(result.URL, result.Title) {
+		return nil
+	}
+	a.selected[screenTranslation] = 0
+	a.push(screenTranslation)
+	return nil
+}
+
+func (a *app) loadVideo(url, title string) bool {
+	a.ui.loading("Открываю «" + title + "»…")
+	video, err := a.client.GetVideo(url)
+	if err != nil {
+		a.ui.notice = "Не удалось открыть тайтл: " + err.Error()
+		return false
+	}
+	if video == nil || len(video.Translation) == 0 {
+		a.ui.notice = "У тайтла не найдены озвучки."
+		return false
+	}
+	a.video = video
+	a.titleURL = url
+	a.titleName = title
+	return true
+}
+
+func (a *app) chooseTranslation() error {
+	options := make([]string, len(a.video.Translation))
+	for i, translation := range a.video.Translation {
+		options[i] = translation.Name
+		if translation.IsPremium {
+			options[i] += "  · Premium"
+		}
+	}
+	index, back, err := a.choose("Озвучка", a.titleName, options)
+	if err != nil {
+		return err
+	}
+	if back {
+		a.back()
+		return nil
+	}
+	if a.video.Translation[index].IsPremium {
+		a.ui.notice = "Эта озвучка требует Premium. Выберите доступную."
+		return nil
+	}
+	if !a.loadTranslation(a.video.Translation[index]) {
+		return nil
+	}
+	a.resumeFrom = a.translation.Name
+	a.enterEpisodeSteps()
+	return nil
+}
+
+func (a *app) loadTranslation(translation *hdrezka.Translation) bool {
+	a.ui.loading("Загружаю сезоны и серии…")
+	episodes, err := translation.GetEpisodes()
+	if err != nil {
+		a.ui.notice = "Не удалось получить серии: " + err.Error()
+		return false
+	}
+	a.translation = translation
+	a.episodes = episodes
+	return true
+}
+
+func (a *app) enterEpisodeSteps() {
+	seasons := a.episodes.ListSeasons()
+	if len(seasons) == 0 {
+		a.season, a.episode = 0, 0
+		a.push(screenSession)
+		return
+	}
+	if len(seasons) == 1 {
+		a.season = seasons[0]
+		a.enterEpisodeOrSession()
+		return
+	}
+	a.selected[screenSeason] = 0
+	a.push(screenSeason)
+}
+
+func (a *app) enterEpisodeOrSession() {
+	available := a.episodes.ListEpisodes(a.season)
+	if len(available) == 0 {
+		a.ui.notice = fmt.Sprintf("В сезоне %d серии не найдены.", a.season)
+		return
+	}
+	if len(available) == 1 {
+		a.episode = available[0]
+		a.push(screenSession)
+		return
+	}
+	a.selected[screenEpisode] = 0
+	a.push(screenEpisode)
+}
+
+func (a *app) chooseSeason() error {
+	seasons := a.episodes.ListSeasons()
+	options := make([]string, len(seasons))
+	for i, season := range seasons {
+		options[i] = fmt.Sprintf("Сезон %d  ·  %d серий", season, len(a.episodes[season]))
+	}
+	index, back, err := a.choose("Сезон", a.titleName+"  ·  "+a.translation.Name, options)
+	if err != nil {
+		return err
+	}
+	if back {
+		a.back()
+		if a.screen == screenSession {
+			a.episodeFromSession = false
+		}
+		return nil
+	}
+	a.season = seasons[index]
+	if a.episodeFromSession {
+		a.selected[screenEpisode] = 0
+		a.push(screenEpisode)
+		return nil
+	}
+	a.enterEpisodeOrSession()
+	return nil
+}
+
+func (a *app) chooseEpisode() error {
+	available := a.episodes.ListEpisodes(a.season)
+	options := make([]string, len(available))
+	for i, episode := range available {
+		options[i] = fmt.Sprintf("Серия %d", episode)
+	}
+	context := fmt.Sprintf("%s  ·  %s  ·  сезон %d", a.titleName, a.translation.Name, a.season)
+	index, back, err := a.choose("Серия", context, options)
+	if err != nil {
+		return err
+	}
+	if back {
+		a.back()
+		if a.screen == screenSession {
+			a.episodeFromSession = false
+		}
+		return nil
+	}
+	a.episode = available[index]
+	if a.episodeFromSession {
+		a.episodeFromSession = false
+		for a.screen != screenSession && len(a.stack) > 0 {
+			a.back()
+		}
+	} else {
+		a.push(screenSession)
+	}
+	return nil
+}
+
+func (a *app) session() error {
+	position := getSavedTime(a.titleURL, a.translation.Name, a.season, a.episode)
+	if position == 0 && a.resumeFrom != a.translation.Name {
+		position = getSavedTime(a.titleURL, a.resumeFrom, a.season, a.episode)
+	}
+	context := a.titleName + "  ·  " + a.translation.Name
+	if a.season > 0 {
+		context += fmt.Sprintf("  ·  сезон %d, серия %d", a.season, a.episode)
+	}
+	if position > 0 {
+		context += fmt.Sprintf("  ·  продолжить с %d:%02d", int(position)/60, int(position)%60)
+	}
+	options := []string{"Смотреть"}
+	if a.season > 0 {
+		options = append(options, "Следующая серия", "Предыдущая серия", "Выбрать серию")
+		if len(a.episodes.ListSeasons()) > 1 {
+			options = append(options, "Выбрать сезон")
+		}
+	}
+	options = append(options, "Сменить озвучку", "Назад", "Главное меню")
+	index, back, err := a.choose("Текущий сеанс", context, options)
+	if err != nil {
+		return err
+	}
+	if back {
+		a.back()
+		return nil
+	}
+	switch options[index] {
+	case "Смотреть":
+		return a.watch(position)
+	case "Следующая серия":
+		a.moveEpisode(1)
+	case "Предыдущая серия":
+		a.moveEpisode(-1)
+	case "Выбрать серию":
+		a.episodeFromSession = true
+		a.selected[screenEpisode] = 0
+		for i, episode := range a.episodes.ListEpisodes(a.season) {
+			if episode == a.episode {
+				a.selected[screenEpisode] = i
+				break
+			}
+		}
+		a.push(screenEpisode)
+	case "Выбрать сезон":
+		a.episodeFromSession = true
+		for i, season := range a.episodes.ListSeasons() {
+			if season == a.season {
+				a.selected[screenSeason] = i
+				break
+			}
+		}
+		a.push(screenSeason)
+	case "Сменить озвучку":
+		return a.changeVoice()
+	case "Назад":
+		a.back()
+	case "Главное меню":
+		a.screen = screenMain
+		a.stack = nil
+	}
+	return nil
+}
+
+func (a *app) moveEpisode(direction int) {
+	seasons := a.episodes.ListSeasons()
+	for si, season := range seasons {
+		if season != a.season {
+			continue
+		}
+		available := a.episodes.ListEpisodes(season)
+		for ei, episode := range available {
+			if episode != a.episode {
+				continue
+			}
+			if direction > 0 && ei+1 < len(available) {
+				a.episode = available[ei+1]
+				return
+			}
+			if direction < 0 && ei > 0 {
+				a.episode = available[ei-1]
+				return
+			}
+			if direction > 0 && si+1 < len(seasons) {
+				a.season = seasons[si+1]
+				a.episode = a.episodes.ListEpisodes(a.season)[0]
+				return
+			}
+			if direction < 0 && si > 0 {
+				a.season = seasons[si-1]
+				previous := a.episodes.ListEpisodes(a.season)
+				a.episode = previous[len(previous)-1]
+				return
+			}
+		}
+	}
+	if direction > 0 {
+		a.ui.notice = "Это последняя доступная серия."
+	} else {
+		a.ui.notice = "Это первая доступная серия."
+	}
+}
+
+func (a *app) changeVoice() error {
+	options := make([]string, len(a.video.Translation))
+	selected := 0
+	for i, translation := range a.video.Translation {
+		options[i] = translation.Name
+		if translation.IsPremium {
+			options[i] += "  · Premium"
+		}
+		if translation.Name == a.translation.Name {
+			selected = i
+		}
+	}
+	index, back, err := a.ui.choose("Сменить озвучку", a.titleName, options, selected)
+	if err != nil || back {
+		return err
+	}
+	chosen := a.video.Translation[index]
+	if chosen.IsPremium {
+		a.ui.notice = "Эта озвучка требует Premium."
+		return nil
+	}
+	oldSeason, oldEpisode := a.season, a.episode
+	oldTranslation, oldEpisodes := a.translation, a.episodes
+	if !a.loadTranslation(chosen) {
+		return nil
+	}
+	if len(a.episodes) == 0 {
+		if oldSeason > 0 {
+			a.translation, a.episodes = oldTranslation, oldEpisodes
+			a.ui.notice = "В новой озвучке серии не найдены."
+			return nil
+		}
+		a.season, a.episode = 0, 0
+		return nil
+	}
+	if _, ok := a.episodes[oldSeason][oldEpisode]; ok {
+		a.season, a.episode = oldSeason, oldEpisode
+		return nil
+	}
+	a.season = a.episodes.ListSeasons()[0]
+	a.episode = a.episodes.ListEpisodes(a.season)[0]
+	a.ui.notice = "В новой озвучке прежняя серия недоступна; выбрана первая доступная."
+	return nil
+}
+
+func (a *app) watch(start float64) error {
+	a.ui.loading("Запрашиваю поток…")
+	var stream *hdrezka.Stream
+	var err error
+	if a.season > 0 {
+		stream, err = a.translation.GetStream(a.season, a.episode)
+	} else {
+		stream, err = a.translation.GetStream()
+	}
+	if err != nil {
+		a.ui.notice = "Не удалось получить поток: " + err.Error()
+		return nil
+	}
+	if stream == nil || stream.URL == "" {
+		a.ui.notice = "Сайт не вернул поток для этой озвучки и серии."
+		return nil
+	}
+	available := parseStreamURLs(stream.URL)
+	if len(available) == 0 {
+		a.ui.notice = "Не удалось распознать доступные качества."
+		return nil
+	}
+	options := make([]string, len(available))
+	defaultIndex := len(available) - 1
+	for i, quality := range available {
+		options[i] = quality.Quality
+		if quality.Quality == "1080p" {
+			defaultIndex = i
+		}
+	}
+	index, back, err := a.ui.choose("Качество", a.titleName, options, defaultIndex)
+	if err != nil || back {
+		return err
+	}
+	a.ui.clear()
+	name := a.titleName
+	if a.season > 0 {
+		name += fmt.Sprintf(" (S%dE%d)", a.season, a.episode)
+	}
+	finalTime, err := playMPV(available[index].URL, name, start)
+	if err != nil {
+		a.ui.notice = "Ошибка воспроизведения: " + err.Error()
+		return nil
+	}
+	updateHistory(a.titleURL, a.titleName, a.translation.Name, a.season, a.episode, finalTime)
+	a.resumeFrom = a.translation.Name
+	a.ui.notice = fmt.Sprintf("Прогресс сохранён: %.0f сек.", finalTime)
+	return nil
+}
+
+func (a *app) sortedHistoryTitles() []*TitleRecord {
+	var titles []*TitleRecord
+	for _, title := range appHistory.Titles {
+		if title != nil {
+			titles = append(titles, title)
+		}
+	}
+	sort.Slice(titles, func(i, j int) bool { return titles[i].LastSeen.After(titles[j].LastSeen) })
+	return titles
+}
+
+func (a *app) historyTitles() error {
+	titles := a.sortedHistoryTitles()
+	options := make([]string, len(titles))
+	for i, title := range titles {
+		options[i] = title.TitleName + "  ·  " + title.LastSeen.Format("02.01 15:04")
+	}
+	index, back, err := a.choose("История", "Недавно просмотренные тайтлы", options)
+	if err != nil {
+		return err
+	}
+	if back {
+		a.back()
+		return nil
+	}
+	a.historyTitle = titles[index]
+	a.selected[screenHistoryVoice] = 0
+	a.push(screenHistoryVoice)
+	return nil
+}
+
+func (a *app) sortedHistoryVoices() []*TranslationRecord {
+	var voices []*TranslationRecord
+	for _, voice := range a.historyTitle.Translations {
+		if voice != nil {
+			voices = append(voices, voice)
+		}
+	}
+	sort.Slice(voices, func(i, j int) bool { return voices[i].LastSeen.After(voices[j].LastSeen) })
+	return voices
+}
+
+func (a *app) historyVoices() error {
+	voices := a.sortedHistoryVoices()
+	options := make([]string, len(voices))
+	for i, voice := range voices {
+		options[i] = voice.Name
+	}
+	index, back, err := a.choose("История › Озвучка", a.historyTitle.TitleName, options)
+	if err != nil {
+		return err
+	}
+	if back {
+		a.back()
+		return nil
+	}
+	a.historyVoice = voices[index]
+	a.selected[screenHistoryEp] = 0
+	a.push(screenHistoryEp)
+	return nil
+}
+
+func (a *app) sortedHistoryEpisodes() []*EpisodeRecord {
+	var episodes []*EpisodeRecord
+	for _, episode := range a.historyVoice.Episodes {
+		if episode != nil {
+			episodes = append(episodes, episode)
+		}
+	}
+	sort.Slice(episodes, func(i, j int) bool { return episodes[i].LastSeen.After(episodes[j].LastSeen) })
+	return episodes
+}
+
+func (a *app) historyEpisodes() error {
+	episodes := a.sortedHistoryEpisodes()
+	options := make([]string, len(episodes))
+	for i, episode := range episodes {
+		if episode.Season > 0 {
+			options[i] = fmt.Sprintf("Сезон %d, серия %d", episode.Season, episode.Episode)
+		} else {
+			options[i] = "Фильм"
+		}
+		options[i] += fmt.Sprintf("  ·  остановка %d:%02d", int(episode.TimePos)/60, int(episode.TimePos)%60)
+	}
+	index, back, err := a.choose("История › Серия", a.historyTitle.TitleName+"  ·  "+a.historyVoice.Name, options)
+	if err != nil {
+		return err
+	}
+	if back {
+		a.back()
+		return nil
+	}
+	episode := episodes[index]
+	if a.loadSession(a.historyTitle.URL, a.historyTitle.TitleName, a.historyVoice.Name, episode.Season, episode.Episode) {
+		a.push(screenSession)
+	}
+	return nil
+}
+
+func (a *app) loadSession(url, title, voice string, season, episode int) bool {
+	if !a.loadVideo(url, title) {
+		return false
+	}
+	var selected *hdrezka.Translation
+	for _, translation := range a.video.Translation {
+		if translation.Name == voice {
+			selected = translation
+			break
+		}
+	}
+	if selected == nil {
+		selected = a.video.Translation[0]
+		a.ui.notice = "Сохранённая озвучка исчезла; выбрана первая доступная."
+	}
+	if selected.IsPremium {
+		a.ui.notice = "Сохранённая озвучка требует Premium. На экране сеанса можно сменить озвучку."
+	}
+	if !a.loadTranslation(selected) {
+		return false
+	}
+	if season > 0 && len(a.episodes) == 0 {
+		a.ui.notice = "Для сохранённого сериала список серий сейчас недоступен."
+		return false
+	}
+	a.resumeFrom = voice
+	a.season, a.episode = season, episode
+	if len(a.episodes) == 0 {
+		a.season, a.episode = 0, 0
+	} else if _, ok := a.episodes[season][episode]; !ok {
+		a.season = a.episodes.ListSeasons()[0]
+		a.episode = a.episodes.ListEpisodes(a.season)[0]
+		a.ui.notice = "Сохранённая серия недоступна; выбрана первая доступная."
+	}
+	return true
+}
