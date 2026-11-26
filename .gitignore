@@ -1,0 +1,9 @@
+# Личная история просмотра и локальные файлы
+history.json
+fairy-vision.zip
+*.log
+
+# Локальные сборки и пакеты релиза
+/rezka-cli
+/win/rezka-cli.exe
+/dist/
