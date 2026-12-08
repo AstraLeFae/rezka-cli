@@ -238,9 +238,22 @@ func main() {
 		} else {
 			ui.notice = "Сайт недоступен: " + err.Error()
 		}
-		choice, _, err := ui.choose("Нет соединения", "Проверьте интернет или задайте REZKA_URL", []string{"Повторить проверку", "Выйти"}, 0)
-		if err != nil || choice != 0 {
-			return
+		retry := false
+		for !retry {
+			choice, back, err := ui.choose("Нет соединения", "Проверьте интернет или задайте REZKA_URL", []string{"Повторить проверку", "Проверить обновления", "Выйти"}, 0)
+			if err != nil || back {
+				return
+			}
+			switch choice {
+			case 0:
+				retry = true
+			case 1:
+				if err := checkUpdateUI(ui); err != nil {
+					return
+				}
+			default:
+				return
+			}
 		}
 	}
 	runApp(client)

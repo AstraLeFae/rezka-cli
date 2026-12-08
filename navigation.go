@@ -302,33 +302,37 @@ func (a *app) mainMenu() error {
 }
 
 func (a *app) checkUpdate() error {
-	a.ui.loading("Проверяю GitHub Releases…")
+	return checkUpdateUI(a.ui)
+}
+
+func checkUpdateUI(ui *terminalUI) error {
+	ui.loading("Проверяю GitHub Releases…")
 	release, err := fetchLatestRelease()
 	if err != nil {
-		a.ui.notice = "Не удалось проверить обновления: " + err.Error()
+		ui.notice = "Не удалось проверить обновления: " + err.Error()
 		return nil
 	}
 	if !newerVersion(release.Tag, version) {
-		a.ui.notice = "Установлена актуальная версия: " + version
+		ui.notice = "Установлена актуальная версия: " + version
 		return nil
 	}
 	asset, err := releaseArchive(release)
 	if err != nil {
-		a.ui.notice = err.Error()
+		ui.notice = err.Error()
 		return nil
 	}
-	a.ui.preview = func(int) previewPane {
+	ui.preview = func(int) previewPane {
 		return previewPane{Title: "Обновление", Lines: []string{"Установлена: " + version, "Доступна: " + release.Tag, "", "Источник: GitHub Releases", "Архив будет проверен по SHA-256 перед заменой файла."}}
 	}
-	defer func() { a.ui.preview = nil }()
-	choice, back, err := a.ui.choose("Доступна версия "+release.Tag, "Сейчас: "+version+"  ·  Источник: "+release.URL, []string{"Отмена", "Скачать и установить"}, 0)
+	defer func() { ui.preview = nil }()
+	choice, back, err := ui.choose("Доступна версия "+release.Tag, "Сейчас: "+version+"  ·  Источник: "+release.URL, []string{"Отмена", "Скачать и установить"}, 0)
 	if err != nil || back || choice == 0 {
 		return err
 	}
-	a.ui.loading("Скачиваю и проверяю архив…")
+	ui.loading("Скачиваю и проверяю архив…")
 	archive, err := downloadUpdate(asset)
 	if err != nil {
-		a.ui.notice = "Обновление отменено: " + err.Error()
+		ui.notice = "Обновление отменено: " + err.Error()
 		return nil
 	}
 	binary, err := extractBinary(archive)
@@ -336,7 +340,7 @@ func (a *app) checkUpdate() error {
 		err = installUpdate(binary)
 	}
 	if err != nil {
-		a.ui.notice = "Не удалось установить обновление: " + err.Error()
+		ui.notice = "Не удалось установить обновление: " + err.Error()
 		return nil
 	}
 	fmt.Printf("\nВерсия %s установлена. Запустите программу снова.\n", release.Tag)
