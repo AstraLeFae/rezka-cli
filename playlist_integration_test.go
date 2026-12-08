@@ -76,6 +76,7 @@ func TestSlidingMPVPlaylist(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	t.Cleanup(func() { _ = sendMPV(conn, "quit") })
 	reader := json.NewDecoder(conn)
 	command := func(parts ...any) {
 		t.Helper()
@@ -83,6 +84,24 @@ func TestSlidingMPVPlaylist(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Wait for the first file to load and for the three-item window to settle.
+	ready := false
+	for limit := time.Now().Add(5 * time.Second); time.Now().Before(limit); {
+		command("get_property", "path")
+		var reply struct {
+			Data string `json:"data"`
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		if reader.Decode(&reply) == nil && reply.Data == videos[1] {
+			ready = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("mpv не открыл начальную серию")
+	}
+	time.Sleep(300 * time.Millisecond)
 	command("playlist-next")
 	targets := []struct {
 		path string

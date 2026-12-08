@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -16,16 +17,30 @@ import (
 var errQuit = errors.New("выход")
 
 type terminalUI struct {
-	interactive bool
-	color       bool
-	input       *bufio.Reader
-	notice      string
-	deleted     bool
+	interactive   bool
+	color         bool
+	input         *bufio.Reader
+	notice        string
+	deleted       bool
+	preview       func(int) previewPane
+	imageCache    map[string][]string
+	imageGraphics map[string][]byte
+	imageWait     map[string]bool
+	imageReady    chan previewImage
+	imageCancel   func()
+	activeImage   string
+	kittenPath    string
+	kittenImageID uint32
+	kittenVisible bool
+	headerRows    int
+	siteClient    *http.Client
 }
 
 func newTerminalUI() *terminalUI {
 	interactive := term.IsTerminal(int(os.Stdin.Fd()))
-	return &terminalUI{interactive: interactive, color: interactive && os.Getenv("NO_COLOR") == "", input: bufio.NewReader(os.Stdin)}
+	u := &terminalUI{interactive: interactive, color: interactive && os.Getenv("NO_COLOR") == "", input: bufio.NewReader(os.Stdin), imageCache: make(map[string][]string), imageGraphics: make(map[string][]byte), imageWait: make(map[string]bool), imageReady: make(chan previewImage, 32)}
+	u.initKitten()
+	return u
 }
 
 func (u *terminalUI) tint(code, value string) string {
@@ -37,6 +52,7 @@ func (u *terminalUI) tint(code, value string) string {
 
 func (u *terminalUI) clear() {
 	if u.interactive {
+		u.clearKitten()
 		fmt.Print("\x1b[2J\x1b[H")
 	} else {
 		fmt.Println()
@@ -53,6 +69,13 @@ func (u *terminalUI) printf(format string, args ...any) {
 
 func (u *terminalUI) header(title, context string) {
 	u.clear()
+	u.headerRows = 2
+	if context != "" {
+		u.headerRows++
+	}
+	if u.notice != "" {
+		u.headerRows += 2
+	}
 	u.printf("%s  %s\n", u.tint("1;36", "◆ rezka-cli"), u.tint("1", title))
 	if context != "" {
 		u.printf("%s\n", u.tint("2", context))
@@ -198,6 +221,7 @@ func (u *terminalUI) choose(title, context string, options []string, selected in
 		return -1, false, err
 	}
 	defer term.Restore(int(os.Stdin.Fd()), state)
+draw:
 	for {
 		u.header(title, context)
 		visible := terminalHeight() - 9
@@ -218,20 +242,33 @@ func (u *terminalUI) choose(title, context string, options []string, selected in
 		if end > len(options) {
 			end = len(options)
 		}
-		if start > 0 {
-			u.printf("  ↑ ещё %d\n", start)
-		}
-		for i := start; i < end; i++ {
-			if i == selected {
-				u.printf("  %s %s\n", u.tint("1;36", "❯"), u.tint("1", options[i]))
-			} else {
-				u.printf("    %s\n", options[i])
+		if u.preview != nil && terminalWidth() >= 95 {
+			u.renderWide(options, selected, start, end)
+		} else {
+			if start > 0 {
+				u.printf("  ↑ ещё %d\n", start)
+			}
+			for i := start; i < end; i++ {
+				if i == selected {
+					u.printf("  %s %s\n", u.tint("1;36", "❯"), u.tint("1", options[i]))
+				} else {
+					u.printf("    %s\n", options[i])
+				}
+			}
+			if end < len(options) {
+				u.printf("  ↓ ещё %d\n", len(options)-end)
 			}
 		}
-		if end < len(options) {
-			u.printf("  ↓ ещё %d\n", len(options)-end)
-		}
 		u.printf("\n%s\n", u.tint("2", "↑/↓ выбрать  ·  Enter открыть  ·  Esc назад  ·  Ctrl+C выход"))
+		u.drawKitten()
+		for u.hasPendingImage() {
+			if u.acceptImage() {
+				continue draw
+			}
+			if hasPendingInput() {
+				break
+			}
+		}
 		key, err := readKey()
 		if err != nil {
 			return -1, false, err

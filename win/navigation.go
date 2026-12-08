@@ -2,7 +2,9 @@ package main
 
 import (
 	"fmt"
+	"net/url"
 	"sort"
+	"strings"
 
 	hdrezka "github.com/n0madic/go-hdrezka"
 )
@@ -102,11 +104,165 @@ func (a *app) back() {
 }
 
 func (a *app) choose(title, context string, options []string) (int, bool, error) {
+	if a.client != nil {
+		a.ui.siteClient = a.client.Client
+	}
+	a.ui.preview = func(index int) previewPane { return a.previewForScreen(index) }
+	defer func() { a.ui.preview = nil; a.ui.stopImage(); a.ui.clearKitten() }()
 	index, back, err := a.ui.choose(title, context, options, a.selected[a.screen])
 	if err == nil && !back {
 		a.selected[a.screen] = index
 	}
 	return index, back, err
+}
+
+func (a *app) posterURL(raw string) string {
+	if raw == "" || a.client == nil || a.client.URL == nil {
+		return ""
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return a.client.URL.ResolveReference(parsed).String()
+}
+
+func (a *app) detailURL(raw string) string {
+	if raw == "" || a.client == nil || a.client.URL == nil {
+		return ""
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	parsed.Scheme = a.client.URL.Scheme
+	parsed.Host = a.client.URL.Host
+	return parsed.String()
+}
+
+func (a *app) videoPreview(title string) previewPane {
+	pane := previewPane{Title: title}
+	if a.video == nil {
+		return pane
+	}
+	pane.Poster = a.posterURL(a.video.Cover)
+	if a.video.TitleOriginal != "" && a.video.TitleOriginal != title {
+		pane.Lines = append(pane.Lines, a.video.TitleOriginal)
+	}
+	if a.video.Year != "" {
+		pane.Lines = append(pane.Lines, "Год: "+a.video.Year)
+	}
+	if len(a.video.Categories) > 0 {
+		pane.Lines = append(pane.Lines, "Жанры: "+strings.Join(a.video.Categories, ", "))
+	}
+	if a.video.RatingIMDB.Score > 0 {
+		pane.Lines = append(pane.Lines, fmt.Sprintf("IMDb: %.1f", a.video.RatingIMDB.Score))
+	}
+	if a.video.Description != "" {
+		pane.Lines = append(pane.Lines, "", a.video.Description)
+	}
+	return pane
+}
+
+func (a *app) previewForScreen(index int) previewPane {
+	switch a.screen {
+	case screenMain:
+		panes := []previewPane{
+			{Title: "Поиск", Lines: []string{"Введите название и выберите тайтл из списка."}},
+			{Title: "История", Lines: []string{fmt.Sprintf("Сохранено тайтлов: %d", len(appHistory.Titles)), "Del удаляет выбранный тайтл после подтверждения."}},
+			{Title: "Обновления", Lines: []string{"Установлена версия " + version, "Проверка и установка запускаются вручную."}},
+		}
+		if appHistory.LastWatched != nil {
+			last := appHistory.LastWatched
+			name := last.URL
+			if title := appHistory.Titles[last.URL]; title != nil {
+				name = title.TitleName
+			}
+			detail := "Фильм"
+			if last.Season > 0 {
+				detail = fmt.Sprintf("Сезон %d, серия %d", last.Season, last.Episode)
+			}
+			panes = append(panes, previewPane{Title: "Продолжить", Lines: []string{name, detail}})
+		}
+		panes = append(panes, previewPane{Title: "Выход", Lines: []string{"Закрыть программу."}})
+		if index >= 0 && index < len(panes) {
+			return panes[index]
+		}
+	case screenResults:
+		if index >= 0 && index < len(a.results) {
+			item := a.results[index]
+			pane := previewPane{Title: item.Title, Poster: a.posterURL(item.Cover), DetailURL: a.detailURL(item.URL)}
+			if item.Info != "" {
+				pane.Lines = append(pane.Lines, item.Info)
+			}
+			if item.Description != "" {
+				pane.Lines = append(pane.Lines, "", item.Description)
+			}
+			return pane
+		}
+	case screenHistoryTitle:
+		titles := a.sortedHistoryTitles()
+		if index >= 0 && index < len(titles) {
+			title := titles[index]
+			pane := previewPane{Title: title.TitleName, DetailURL: a.detailURL(title.URL), Lines: []string{"Последний просмотр: " + title.LastSeen.Format("02.01.2006 15:04")}}
+			for _, voice := range title.Translations {
+				if voice != nil {
+					pane.Lines = append(pane.Lines, fmt.Sprintf("%s: %d просмотренных", voice.Name, len(voice.Episodes)))
+				}
+			}
+			pane.Lines = append(pane.Lines, "", "Del — удалить из истории")
+			return pane
+		}
+	case screenHistoryVoice, screenHistoryEp:
+		if a.historyTitle != nil {
+			pane := previewPane{Title: a.historyTitle.TitleName}
+			if a.screen == screenHistoryVoice {
+				voices := a.sortedHistoryVoices()
+				if index >= 0 && index < len(voices) {
+					pane.Lines = append(pane.Lines, "Озвучка: "+voices[index].Name, fmt.Sprintf("Сохранено серий: %d", len(voices[index].Episodes)))
+				}
+			} else if a.historyVoice != nil {
+				pane.Lines = append(pane.Lines, "Озвучка: "+a.historyVoice.Name)
+				episodes := a.sortedHistoryEpisodes()
+				if index >= 0 && index < len(episodes) {
+					episode := episodes[index]
+					if episode.Season > 0 {
+						pane.Lines = append(pane.Lines, fmt.Sprintf("Сезон %d, серия %d", episode.Season, episode.Episode))
+					}
+					pane.Lines = append(pane.Lines, fmt.Sprintf("Остановка: %d:%02d", int(episode.TimePos)/60, int(episode.TimePos)%60))
+				}
+			}
+			return pane
+		}
+	case screenTranslation, screenSeason, screenEpisode, screenSession:
+		pane := a.videoPreview(a.titleName)
+		if a.translation != nil {
+			pane.Lines = append([]string{"Озвучка: " + a.translation.Name, ""}, pane.Lines...)
+		}
+		if a.screen == screenTranslation && a.video != nil && index >= 0 && index < len(a.video.Translation) {
+			voice := a.video.Translation[index]
+			label := "Выбрана озвучка: " + voice.Name
+			if voice.IsPremium {
+				label += " · Premium"
+			}
+			pane.Lines = append([]string{label, ""}, pane.Lines...)
+		}
+		if a.screen == screenSeason {
+			seasons := a.episodes.ListSeasons()
+			if index >= 0 && index < len(seasons) {
+				pane.Lines = append([]string{fmt.Sprintf("Сезон %d · %d серий", seasons[index], len(a.episodes[seasons[index]])), ""}, pane.Lines...)
+			}
+		}
+		if a.screen == screenEpisode {
+			available := a.episodes.ListEpisodes(a.season)
+			if index >= 0 && index < len(available) {
+				position := getSavedTime(a.titleURL, a.translation.Name, a.season, available[index])
+				pane.Lines = append([]string{fmt.Sprintf("Сезон %d, серия %d", a.season, available[index]), fmt.Sprintf("Сохранённая позиция: %d:%02d", int(position)/60, int(position)%60), ""}, pane.Lines...)
+			}
+		}
+		return pane
+	}
+	return previewPane{Title: "rezka-cli"}
 }
 
 func (a *app) mainMenu() error {
@@ -161,6 +317,10 @@ func (a *app) checkUpdate() error {
 		a.ui.notice = err.Error()
 		return nil
 	}
+	a.ui.preview = func(int) previewPane {
+		return previewPane{Title: "Обновление", Lines: []string{"Установлена: " + version, "Доступна: " + release.Tag, "", "Источник: GitHub Releases", "Архив будет проверен по SHA-256 перед заменой файла."}}
+	}
+	defer func() { a.ui.preview = nil }()
 	choice, back, err := a.ui.choose("Доступна версия "+release.Tag, "Сейчас: "+version+"  ·  Источник: "+release.URL, []string{"Отмена", "Скачать и установить"}, 0)
 	if err != nil || back || choice == 0 {
 		return err

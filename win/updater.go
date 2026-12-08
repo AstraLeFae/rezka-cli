@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-var version = "v0.3.0"
+var version = "v0.4.0"
 
 const latestReleaseURL = "https://api.github.com/repos/AstraLeFae/rezka-cli/releases/latest"
 const maxArchiveSize = 100 << 20
