@@ -38,6 +38,7 @@ type app struct {
 	season             int
 	episode            int
 	resumeFrom         string
+	lastQuality        string
 	episodeFromSession bool
 	historyTitle       *TitleRecord
 	historyVoice       *TranslationRecord
@@ -49,6 +50,9 @@ func runApp(client *hdrezka.HDRezka) {
 		ui:       newTerminalUI(),
 		screen:   screenMain,
 		selected: make(map[screen]int),
+	}
+	if client.URL != nil {
+		a.ui.notice = "Подключено: " + client.URL.Host
 	}
 	for {
 		var err error
@@ -106,7 +110,7 @@ func (a *app) choose(title, context string, options []string) (int, bool, error)
 }
 
 func (a *app) mainMenu() error {
-	options := []string{"Поиск", "История"}
+	options := []string{"Поиск", "История", "Проверить обновления"}
 	if appHistory.LastWatched != nil {
 		options = append(options, "Продолжить последний просмотр")
 	}
@@ -124,6 +128,8 @@ func (a *app) mainMenu() error {
 		} else {
 			a.push(screenHistoryTitle)
 		}
+	case "Проверить обновления":
+		return a.checkUpdate()
 	case "Продолжить последний просмотр":
 		lw := appHistory.LastWatched
 		if lw == nil || appHistory.Titles[lw.URL] == nil {
@@ -137,6 +143,44 @@ func (a *app) mainMenu() error {
 		return errQuit
 	}
 	return nil
+}
+
+func (a *app) checkUpdate() error {
+	a.ui.loading("Проверяю GitHub Releases…")
+	release, err := fetchLatestRelease()
+	if err != nil {
+		a.ui.notice = "Не удалось проверить обновления: " + err.Error()
+		return nil
+	}
+	if !newerVersion(release.Tag, version) {
+		a.ui.notice = "Установлена актуальная версия: " + version
+		return nil
+	}
+	asset, err := releaseArchive(release)
+	if err != nil {
+		a.ui.notice = err.Error()
+		return nil
+	}
+	choice, back, err := a.ui.choose("Доступна версия "+release.Tag, "Сейчас: "+version+"  ·  Источник: "+release.URL, []string{"Отмена", "Скачать и установить"}, 0)
+	if err != nil || back || choice == 0 {
+		return err
+	}
+	a.ui.loading("Скачиваю и проверяю архив…")
+	archive, err := downloadUpdate(asset)
+	if err != nil {
+		a.ui.notice = "Обновление отменено: " + err.Error()
+		return nil
+	}
+	binary, err := extractBinary(archive)
+	if err == nil {
+		err = installUpdate(binary)
+	}
+	if err != nil {
+		a.ui.notice = "Не удалось установить обновление: " + err.Error()
+		return nil
+	}
+	fmt.Printf("\nВерсия %s установлена. Запустите программу снова.\n", release.Tag)
+	return errQuit
 }
 
 func (a *app) search() error {
@@ -482,6 +526,13 @@ func (a *app) changeVoice() error {
 }
 
 func (a *app) watch(start float64) error {
+	if a.season > 0 {
+		return a.watchSeries(start)
+	}
+	return a.watchOne(start)
+}
+
+func (a *app) watchOne(start float64) error {
 	a.ui.loading("Запрашиваю поток…")
 	var stream *hdrezka.Stream
 	var err error
@@ -515,6 +566,7 @@ func (a *app) watch(start float64) error {
 	if err != nil || back {
 		return err
 	}
+	a.lastQuality = available[index].Quality
 	a.ui.clear()
 	name := a.titleName
 	if a.season > 0 {
@@ -548,12 +600,29 @@ func (a *app) historyTitles() error {
 	for i, title := range titles {
 		options[i] = title.TitleName + "  ·  " + title.LastSeen.Format("02.01 15:04")
 	}
-	index, back, err := a.choose("История", "Недавно просмотренные тайтлы", options)
+	index, back, err := a.choose("История", "Del — удалить выбранный тайтл", options)
 	if err != nil {
 		return err
 	}
 	if back {
 		a.back()
+		return nil
+	}
+	if a.ui.deleted {
+		a.ui.deleted = false
+		name := titles[index].TitleName
+		confirm, cancelled, err := a.ui.choose("Удалить из истории?", name, []string{"Нет, оставить", "Да, удалить"}, 0)
+		if err != nil {
+			return err
+		}
+		if !cancelled && confirm == 1 {
+			deleteHistoryTitle(titles[index].URL)
+			a.selected[screenHistoryTitle] = 0
+			a.ui.notice = "«" + name + "» удалён из истории."
+			if len(appHistory.Titles) == 0 {
+				a.back()
+			}
+		}
 		return nil
 	}
 	a.historyTitle = titles[index]

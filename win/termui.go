@@ -17,13 +17,23 @@ var errQuit = errors.New("выход")
 
 type terminalUI struct {
 	interactive bool
+	color       bool
 	input       *bufio.Reader
 	notice      string
+	deleted     bool
 }
 
 func newTerminalUI() *terminalUI {
 	enableVirtualTerminalOutput()
-	return &terminalUI{interactive: term.IsTerminal(int(os.Stdin.Fd())), input: bufio.NewReader(os.Stdin)}
+	interactive := term.IsTerminal(int(os.Stdin.Fd()))
+	return &terminalUI{interactive: interactive, color: interactive && os.Getenv("NO_COLOR") == "", input: bufio.NewReader(os.Stdin)}
+}
+
+func (u *terminalUI) tint(code, value string) string {
+	if !u.color {
+		return value
+	}
+	return "\x1b[" + code + "m" + value + "\x1b[0m"
 }
 
 func (u *terminalUI) clear() {
@@ -44,13 +54,13 @@ func (u *terminalUI) printf(format string, args ...any) {
 
 func (u *terminalUI) header(title, context string) {
 	u.clear()
-	u.printf("rezka-cli  ›  %s\n", title)
+	u.printf("%s  %s\n", u.tint("1;36", "◆ rezka-cli"), u.tint("1", title))
 	if context != "" {
-		u.printf("%s\n", context)
+		u.printf("%s\n", u.tint("2", context))
 	}
-	u.printf("%s\n", strings.Repeat("─", 48))
+	u.printf("%s\n", u.tint("2;36", strings.Repeat("─", 48)))
 	if u.notice != "" {
-		u.printf("[!] %s\n\n", u.notice)
+		u.printf("%s %s\n\n", u.tint("1;33", "!"), u.notice)
 	}
 }
 
@@ -116,6 +126,11 @@ func readKey() (keyEvent, error) {
 			return keyEvent{kind: "home"}, nil
 		case 'F':
 			return keyEvent{kind: "end"}, nil
+		case '3':
+			if hasPendingInput() {
+				_, _ = readByte() // '~' in the Delete sequence
+			}
+			return keyEvent{kind: "delete"}, nil
 		}
 		return keyEvent{kind: "ignore"}, nil
 	}
@@ -167,6 +182,10 @@ func (u *terminalUI) choose(title, context string, options []string, selected in
 			return -1, false, errQuit
 		}
 		line = strings.TrimSpace(line)
+		if title == "История" && strings.EqualFold(line, "del") {
+			u.deleted = true
+			return selected, false, nil
+		}
 		if line == "0" || strings.EqualFold(line, "b") {
 			return -1, true, nil
 		}
@@ -212,7 +231,7 @@ func (u *terminalUI) choose(title, context string, options []string, selected in
 		}
 		for i := start; i < end; i++ {
 			if i == selected {
-				u.printf("  ❯ %s\n", options[i])
+				u.printf("  %s %s\n", u.tint("1;36", "❯"), u.tint("1", options[i]))
 			} else {
 				u.printf("    %s\n", options[i])
 			}
@@ -220,7 +239,7 @@ func (u *terminalUI) choose(title, context string, options []string, selected in
 		if end < len(options) {
 			u.printf("  ↓ ещё %d\n", len(options)-end)
 		}
-		u.printf("\n↑/↓ — выбрать   Enter — открыть   Esc — назад   Ctrl+C — выход\n")
+		u.printf("\n%s\n", u.tint("2", "↑/↓ выбрать  ·  Enter открыть  ·  Esc назад  ·  Ctrl+C выход"))
 		key, err := readKey()
 		if err != nil {
 			return -1, false, err
@@ -242,6 +261,11 @@ func (u *terminalUI) choose(title, context string, options []string, selected in
 		case "enter":
 			u.notice = ""
 			return selected, false, nil
+		case "delete":
+			if title == "История" {
+				u.deleted = true
+				return selected, false, nil
+			}
 		case "char":
 			if key.text == "j" {
 				selected = (selected + 1) % len(options)

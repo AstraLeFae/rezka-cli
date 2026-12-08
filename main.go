@@ -16,7 +16,7 @@ import (
 	"github.com/n0madic/go-hdrezka"
 )
 
-const historyFile = "history.json"
+var historyFile = "history.json"
 
 type EpisodeRecord struct {
 	Season   int       `json:"season"`
@@ -119,6 +119,18 @@ func getSavedTime(url, transName string, season, episode int) float64 {
 	return 0
 }
 
+func deleteHistoryTitle(url string) bool {
+	if _, ok := appHistory.Titles[url]; !ok {
+		return false
+	}
+	delete(appHistory.Titles, url)
+	if appHistory.LastWatched != nil && appHistory.LastWatched.URL == url {
+		appHistory.LastWatched = nil
+	}
+	saveHistory()
+	return true
+}
+
 type QualityStream struct {
 	Quality string
 	URL     string
@@ -185,8 +197,20 @@ func main() {
 		}
 		mirrors = append([]string{custom}, mirrors...)
 	}
-	if err := client.WithMirrors(mirrors...).Init(); err != nil {
-		log.Fatalf("Не удалось подключиться к сайту: %v", err)
+	client.WithMirrors(mirrors...)
+	ui := newTerminalUI()
+	for {
+		ui.loading("Проверяю доступность сайта…")
+		if err := client.Init(); err == nil {
+			ui.notice = "Сайт доступен: " + client.URL.Host
+			break
+		} else {
+			ui.notice = "Сайт недоступен: " + err.Error()
+		}
+		choice, _, err := ui.choose("Нет соединения", "Проверьте интернет или задайте REZKA_URL", []string{"Повторить проверку", "Выйти"}, 0)
+		if err != nil || choice != 0 {
+			return
+		}
 	}
 	runApp(client)
 }
