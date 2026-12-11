@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/term"
@@ -17,29 +18,37 @@ import (
 var errQuit = errors.New("выход")
 
 type terminalUI struct {
-	interactive   bool
-	color         bool
-	input         *bufio.Reader
-	notice        string
-	deleted       bool
-	preview       func(int) previewPane
-	imageCache    map[string][]string
-	imageGraphics map[string][]byte
-	imageWait     map[string]bool
-	imageReady    chan previewImage
-	imageCancel   func()
-	activeImage   string
-	kittenPath    string
-	kittenImageID uint32
-	kittenVisible bool
-	headerRows    int
-	siteClient    *http.Client
+	interactive    bool
+	color          bool
+	input          *bufio.Reader
+	notice         string
+	deleted        bool
+	preview        func(int) previewPane
+	imageCache     map[string][]string
+	imageGraphics  map[string][]byte
+	imageFailed    map[string]time.Time
+	imageWait      map[string]bool
+	imageReady     chan previewImage
+	imageCancel    func()
+	activeImage    string
+	imageSpinnerX  int
+	imageSpinnerY  int
+	imageSpinFrame int
+	imageGraphicX  int
+	imageGraphicY  int
+	kittenPath     string
+	kittenImageID  uint32
+	kittenVisible  bool
+	headerRows     int
+	progressRow    int
+	progressLast   string
+	siteClient     *http.Client
 }
 
 func newTerminalUI() *terminalUI {
 	enableVirtualTerminalOutput()
 	interactive := term.IsTerminal(int(os.Stdin.Fd()))
-	u := &terminalUI{interactive: interactive, color: interactive && os.Getenv("NO_COLOR") == "", input: bufio.NewReader(os.Stdin), imageCache: make(map[string][]string), imageGraphics: make(map[string][]byte), imageWait: make(map[string]bool), imageReady: make(chan previewImage, 32)}
+	u := &terminalUI{interactive: interactive, color: interactive && os.Getenv("NO_COLOR") == "", input: bufio.NewReader(os.Stdin), imageCache: make(map[string][]string), imageGraphics: make(map[string][]byte), imageFailed: make(map[string]time.Time), imageWait: make(map[string]bool), imageReady: make(chan previewImage, 32)}
 	u.initKitten()
 	return u
 }
@@ -90,6 +99,27 @@ func (u *terminalUI) header(title, context string) {
 func (u *terminalUI) loading(message string) {
 	u.clear()
 	fmt.Printf("%s\n", message)
+}
+
+func (u *terminalUI) nowPlaying(title, episode, translation, quality string, playlist bool) {
+	u.clear()
+	u.printf("%s  %s\n", u.tint("1;36", "◆ rezka-cli"), u.tint("1", "Сейчас играет"))
+	u.printf("%s\n\n", u.tint("2;36", strings.Repeat("─", 48)))
+	u.printf("  %s\n", u.tint("1", strings.TrimSpace(fitLine(title, terminalWidth()-4))))
+	if episode != "" {
+		u.printf("  %s\n", u.tint("2", episode))
+	}
+	u.progressRow = 6
+	if episode != "" {
+		u.progressRow++
+	}
+	u.progressLast = ""
+	u.printf("\n  %s\n", "────────────────────  00:00  ·  осталось —")
+	u.printf("\n  %s  ·  %s\n", translation, quality)
+	u.printf("\n%s\n", u.tint("2", "Управление — в окне mpv. Закройте плеер, чтобы вернуться."))
+	if playlist {
+		u.printf("%s\n", u.tint("2", "Соседние серии: кнопки плейлиста или < / >."))
+	}
 }
 
 type keyEvent struct {
@@ -276,6 +306,7 @@ draw:
 			if hasPendingInput() {
 				break
 			}
+			u.tickImageSpinner()
 		}
 		key, err := readKey()
 		if err != nil {

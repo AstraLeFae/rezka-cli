@@ -306,8 +306,9 @@ func (a *app) checkUpdate() error {
 }
 
 func checkUpdateUI(ui *terminalUI) error {
-	ui.loading("Проверяю GitHub Releases…")
+	indicator := ui.startLoading("Проверяю GitHub Releases…")
 	release, err := fetchLatestRelease()
+	indicator.Stop()
 	if err != nil {
 		ui.notice = "Не удалось проверить обновления: " + err.Error()
 		return nil
@@ -329,8 +330,9 @@ func checkUpdateUI(ui *terminalUI) error {
 	if err != nil || back || choice == 0 {
 		return err
 	}
-	ui.loading("Скачиваю и проверяю архив…")
+	indicator = ui.startLoading("Скачиваю и проверяю архив…")
 	archive, err := downloadUpdate(asset)
+	indicator.Stop()
 	if err != nil {
 		ui.notice = "Обновление отменено: " + err.Error()
 		return nil
@@ -731,12 +733,13 @@ func (a *app) watchOne(start float64) error {
 		return err
 	}
 	a.lastQuality = available[index].Quality
-	a.ui.clear()
+	indicator := a.ui.startLoading("Запускаю mpv…")
+	defer indicator.Stop()
 	name := a.titleName
 	if a.season > 0 {
 		name += fmt.Sprintf(" (S%dE%d)", a.season, a.episode)
 	}
-	finalTime, err := playMPV(available[index].URL, name, start)
+	finalTime, err := playMPV(available[index].URL, name, start, indicator, a.ui, a.translation.Name, a.lastQuality)
 	if err != nil {
 		a.ui.notice = "Ошибка воспроизведения: " + err.Error()
 		return nil

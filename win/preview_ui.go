@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -15,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -182,6 +179,7 @@ func (u *terminalUI) posterRows(pane previewPane, x, y int) []string {
 	if !u.color || u.kittenPath == "" || pane.DetailURL == "" {
 		return nil
 	}
+	u.imageGraphicX, u.imageGraphicY = x, y
 	width := 40
 	if available := terminalWidth() - 66; available < width {
 		width = available
@@ -203,8 +201,18 @@ func (u *terminalUI) posterRows(pane previewPane, x, y int) []string {
 		u.activeImage = key
 	}
 	if rows, ok := u.imageCache[key]; ok {
+		u.imageSpinnerX = 0
 		return rows
 	}
+	if until, failed := u.imageFailed[key]; failed {
+		if time.Now().Before(until) {
+			u.imageSpinnerX = 0
+			return nil
+		}
+		delete(u.imageFailed, key)
+	}
+	u.imageSpinnerX, u.imageSpinnerY = x+1, y+1
+	u.imageSpinFrame = 0
 	if !u.imageWait[key] {
 		u.imageWait[key] = true
 		ctx, cancel := context.WithCancel(context.Background())
@@ -225,10 +233,20 @@ func (u *terminalUI) posterRows(pane previewPane, x, y int) []string {
 			}
 		}()
 	}
-	return []string{"Обложка загружается…", ""}
+	return []string{"⠋ Обложка загружается…", ""}
+}
+
+func (u *terminalUI) tickImageSpinner() {
+	if u.imageSpinnerX == 0 || !u.interactive {
+		return
+	}
+	frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+	u.imageSpinFrame++
+	fmt.Printf("\x1b7\x1b[%d;%dH%s Обложка загружается…\x1b8", u.imageSpinnerY, u.imageSpinnerX, frames[u.imageSpinFrame%len(frames)])
 }
 
 func (u *terminalUI) stopImage() {
+	u.imageSpinnerX = 0
 	if u.imageCancel != nil {
 		u.imageCancel()
 		u.imageCancel = nil
@@ -245,8 +263,12 @@ func (u *terminalUI) acceptImage() bool {
 	select {
 	case result := <-u.imageReady:
 		delete(u.imageWait, result.url)
-		u.imageCache[result.url] = result.rows
-		u.imageGraphics[result.url] = result.graphics
+		if len(result.graphics) == 0 {
+			u.imageFailed[result.url] = time.Now().Add(30 * time.Second)
+		} else {
+			u.imageCache[result.url] = result.rows
+			u.imageGraphics[result.url] = result.graphics
+		}
 		return result.url == u.activeImage
 	default:
 		return false
@@ -254,7 +276,7 @@ func (u *terminalUI) acceptImage() bool {
 }
 
 func downloadPoster(ctx context.Context, detailURL string, siteClient *http.Client, width, height, x, y int, kittenPath string, kittenID uint32) posterRender {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	if siteClient == nil || kittenPath == "" {
 		return posterRender{}
@@ -263,12 +285,12 @@ func downloadPoster(ctx context.Context, detailURL string, siteClient *http.Clie
 	if cover == "" {
 		return posterRender{}
 	}
-	data := fetchPosterBytes(ctx, cover)
+	data := fetchPosterBytes(ctx, siteClient, cover, detailURL)
 	if len(data) == 0 {
 		return posterRender{}
 	}
 	config, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || config.Width < 400 || config.Height < 600 || config.Width > 10000 || config.Height > 10000 || int64(config.Width)*int64(config.Height) > 20_000_000 {
+	if err != nil || config.Width < 400 || config.Height < 550 || config.Width > 10000 || config.Height > 10000 || int64(config.Width)*int64(config.Height) > 20_000_000 {
 		return posterRender{}
 	}
 	graphics := kittenPoster(ctx, kittenPath, data, width, height, x, y, kittenID)
@@ -278,16 +300,17 @@ func downloadPoster(ctx context.Context, detailURL string, siteClient *http.Clie
 	return posterRender{rows: make([]string, height+1), graphics: graphics}
 }
 
-func fetchPosterBytes(ctx context.Context, rawURL string) []byte {
+func fetchPosterBytes(ctx context.Context, client *http.Client, rawURL, detailURL string) []byte {
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
 		return nil
 	}
-	client := &http.Client{Timeout: 8 * time.Second}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil
 	}
+	req.Header.Set("User-Agent", previewUserAgent)
+	req.Header.Set("Referer", detailURL)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil
@@ -296,8 +319,8 @@ func fetchPosterBytes(ctx context.Context, rawURL string) []byte {
 	if resp.StatusCode != http.StatusOK {
 		return nil
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, (3<<20)+1))
-	if err != nil || len(data) > 3<<20 {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, (12<<20)+1))
+	if err != nil || len(data) > 12<<20 {
 		return nil
 	}
 	return data
@@ -340,29 +363,19 @@ func fetchDetailCover(ctx context.Context, client *http.Client, rawURL string) s
 }
 
 func (u *terminalUI) initKitten() {
-	if !u.color || runtime.GOOS != "linux" || os.Getenv("TMUX") != "" {
+	if !u.color || os.Getenv("WT_SESSION") == "" || os.Getenv("TMUX") != "" {
 		return
 	}
-	if os.Getenv("KITTY_WINDOW_ID") == "" && !strings.Contains(strings.ToLower(os.Getenv("TERM")), "kitty") {
-		return
-	}
-	path, err := exec.LookPath("kitten")
+	path, err := findChafa()
 	if err != nil {
 		return
 	}
-	var random [4]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		return
-	}
 	u.kittenPath = path
-	u.kittenImageID = binary.BigEndian.Uint32(random[:]) | 1
 }
 
 func (u *terminalUI) clearKitten() {
-	if u.kittenVisible {
-		fmt.Printf("\x1b_Ga=d,d=I,i=%d\x1b\\", u.kittenImageID)
-		u.kittenVisible = false
-	}
+	// Sixel is part of the screen buffer; clear() removes the old image.
+	u.kittenVisible = false
 }
 
 func (u *terminalUI) drawKitten() {
@@ -370,18 +383,18 @@ func (u *terminalUI) drawKitten() {
 	if len(graphics) == 0 {
 		return
 	}
-	fmt.Print("\x1b7")
+	fmt.Printf("\x1b7\x1b[%d;%dH", u.imageGraphicY, u.imageGraphicX)
 	_, _ = os.Stdout.Write(graphics)
 	fmt.Print("\x1b8")
 	u.kittenVisible = true
 }
 
 func kittenPoster(ctx context.Context, path string, data []byte, width, height, x, y int, id uint32) []byte {
-	args := []string{"icat", "--place=" + fmt.Sprintf("%dx%d@%dx%d", width, height, x, y), "--align=left", "--scale-up=yes", "--transfer-mode=stream", "--passthrough=none", "--loop=0", "--stdin=yes", "--image-id=" + fmt.Sprint(id), "--use-window-size=" + kittenWindowSize()}
+	args := []string{"--format=sixels", "--probe=off", "--passthrough=none", "--animate=off", "--polite=on", "--relative=on", "--align=top,left", "--size=" + fmt.Sprintf("%dx%d", width, height), "-"}
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Stdin = bytes.NewReader(data)
 	output, err := cmd.Output()
-	if err != nil || len(output) == 0 || len(output) > 2<<20 {
+	if err != nil || len(output) == 0 || len(output) > 8<<20 || !bytes.HasPrefix(output, []byte("\x1bP")) {
 		return nil
 	}
 	return output

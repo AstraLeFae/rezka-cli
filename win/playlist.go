@@ -104,6 +104,8 @@ func (a *app) watchSeries(start float64) error {
 		return err
 	}
 	quality := available[choice].Quality
+	indicator := a.ui.startLoading("Готовлю соседние серии…")
+	defer indicator.Stop()
 	cache := map[episodeKey]string{current: available[choice].URL}
 	items := make([]playlistItem, 0, 3)
 	for j := index - 1; j <= index+1; j++ {
@@ -126,7 +128,8 @@ func (a *app) watchSeries(start float64) error {
 			break
 		}
 	}
-	finalKey, finalPos, err := a.playSeriesPlaylist(order, items, startIndex, quality, start, cache)
+	indicator.SetMessage("Загружаю видео в mpv…")
+	finalKey, finalPos, err := a.playSeriesPlaylist(order, items, startIndex, quality, start, cache, indicator)
 	a.season, a.episode = finalKey.season, finalKey.episode
 	if err != nil {
 		a.ui.notice = "Ошибка mpv: " + err.Error()
@@ -189,8 +192,11 @@ func sendMPV(conn net.Conn, command ...any) error {
 	return err
 }
 
-func (a *app) playSeriesPlaylist(order []episodeKey, items []playlistItem, startIndex int, quality string, start float64, cache map[episodeKey]string) (episodeKey, float64, error) {
+func (a *app) playSeriesPlaylist(order []episodeKey, items []playlistItem, startIndex int, quality string, start float64, cache map[episodeKey]string, loading ...*loadingIndicator) (episodeKey, float64, error) {
+	defer restoreConsole()
 	current := items[startIndex].key
+	var shown episodeKey
+	var duration float64
 	positions := map[episodeKey]float64{current: start}
 	urlToKey := make(map[string]episodeKey)
 	args := make([]string, 0, len(items)+5)
@@ -224,6 +230,9 @@ func (a *app) playSeriesPlaylist(order []episodeKey, items []playlistItem, start
 	if err = sendMPV(conn, "observe_property", 2, "time-pos"); err != nil {
 		return current, start, err
 	}
+	if err = sendMPV(conn, "observe_property", 3, "duration"); err != nil {
+		return current, start, err
+	}
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	for scanner.Scan() {
@@ -233,8 +242,21 @@ func (a *app) playSeriesPlaylist(order []episodeKey, items []playlistItem, start
 		}
 		if event.Event == "property-change" && event.Name == "time-pos" {
 			var value float64
-			if json.Unmarshal(event.Data, &value) == nil && value > 0 {
-				positions[current] = value
+			if json.Unmarshal(event.Data, &value) == nil {
+				if value > 0 {
+					positions[current] = value
+				}
+				if a.ui != nil && shown == current {
+					a.ui.drawPlaybackProgress(value, duration)
+				}
+			}
+		}
+		if event.Event == "property-change" && event.Name == "duration" {
+			if json.Unmarshal(event.Data, &duration) != nil {
+				duration = 0
+			}
+			if a.ui != nil && shown == current {
+				a.ui.drawPlaybackProgress(positions[current], duration)
 			}
 		}
 		if event.Event == "property-change" && event.Name == "path" {
@@ -243,8 +265,24 @@ func (a *app) playSeriesPlaylist(order []episodeKey, items []playlistItem, start
 				if next, ok := urlToKey[path]; ok && next != current {
 					updateHistory(a.titleURL, a.titleName, a.translation.Name, current.season, current.episode, positions[current])
 					current = next
+					duration = 0
 					positions[current] = getSavedTime(a.titleURL, a.translation.Name, current.season, current.episode)
 				}
+			}
+		}
+		if event.Event == "playback-restart" {
+			if len(loading) > 0 && loading[0] != nil {
+				loading[0].Stop()
+			}
+			if shown != current {
+				if a.ui != nil {
+					a.ui.nowPlaying(a.titleName, fmt.Sprintf("Сезон %d, серия %d", current.season, current.episode), a.translation.Name, quality, true)
+				}
+				shown = current
+				minimizeConsole()
+			}
+			if a.ui != nil {
+				a.ui.drawPlaybackProgress(positions[current], duration)
 			}
 		}
 		if event.Event == "file-loaded" {

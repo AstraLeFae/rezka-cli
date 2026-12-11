@@ -155,11 +155,13 @@ func parseStreamURLs(raw string) []QualityStream {
 	return streams
 }
 
-func playMPV(streamURL, title string, startTime float64) (float64, error) {
-	fmt.Printf("[►] Запускаю MPV... (Продолжаем с %.1f сек)\n", startTime)
-
+func playMPV(streamURL, title string, startTime float64, indicator *loadingIndicator, ui *terminalUI, translation, quality string) (float64, error) {
+	defer restoreConsole()
+	ipc := mpvIPCAddress()
+	defer os.Remove(ipc)
 	cmd := exec.Command("mpv", streamURL,
 		"--title="+title,
+		"--input-ipc-server="+ipc,
 		fmt.Sprintf("--start=%f", startTime),
 		"--term-status-msg=MPV_EXIT_TIME=${=time-pos}",
 	)
@@ -168,7 +170,19 @@ func playMPV(streamURL, title string, startTime float64) (float64, error) {
 	cmd.Stdout = &outBuf
 	cmd.Stderr = os.Stderr
 
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		return startTime, fmt.Errorf("mpv: %w", err)
+	}
+	processDone := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go indicator.waitForMPVReady(ipc, processDone, watcherDone, func() {
+		ui.nowPlaying(title, "", translation, quality, false)
+		minimizeConsole()
+	}, ui.drawPlaybackProgress)
+	err := cmd.Wait()
+	close(processDone)
+	<-watcherDone
+	if err != nil {
 		return startTime, fmt.Errorf("mpv: %w", err)
 	}
 
@@ -200,12 +214,14 @@ func main() {
 	client.WithMirrors(mirrors...)
 	ui := newTerminalUI()
 	for {
-		ui.loading("Проверяю доступность сайта…")
-		if err := client.Init(); err == nil {
+		indicator := ui.startLoading("Проверяю доступность сайта…")
+		connectErr := client.Init()
+		indicator.Stop()
+		if connectErr == nil {
 			ui.notice = "Сайт доступен: " + client.URL.Host
 			break
 		} else {
-			ui.notice = "Сайт недоступен: " + err.Error()
+			ui.notice = "Сайт недоступен: " + connectErr.Error()
 		}
 		retry := false
 		for !retry {

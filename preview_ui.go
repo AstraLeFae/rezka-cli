@@ -203,8 +203,18 @@ func (u *terminalUI) posterRows(pane previewPane, x, y int) []string {
 		u.activeImage = key
 	}
 	if rows, ok := u.imageCache[key]; ok {
+		u.imageSpinnerX = 0
 		return rows
 	}
+	if until, failed := u.imageFailed[key]; failed {
+		if time.Now().Before(until) {
+			u.imageSpinnerX = 0
+			return nil
+		}
+		delete(u.imageFailed, key)
+	}
+	u.imageSpinnerX, u.imageSpinnerY = x+1, y+1
+	u.imageSpinFrame = 0
 	if !u.imageWait[key] {
 		u.imageWait[key] = true
 		ctx, cancel := context.WithCancel(context.Background())
@@ -225,10 +235,20 @@ func (u *terminalUI) posterRows(pane previewPane, x, y int) []string {
 			}
 		}()
 	}
-	return []string{"Обложка загружается…", ""}
+	return []string{"⠋ Обложка загружается…", ""}
+}
+
+func (u *terminalUI) tickImageSpinner() {
+	if u.imageSpinnerX == 0 || !u.interactive {
+		return
+	}
+	frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+	u.imageSpinFrame++
+	fmt.Printf("\x1b7\x1b[%d;%dH%s Обложка загружается…\x1b8", u.imageSpinnerY, u.imageSpinnerX, frames[u.imageSpinFrame%len(frames)])
 }
 
 func (u *terminalUI) stopImage() {
+	u.imageSpinnerX = 0
 	if u.imageCancel != nil {
 		u.imageCancel()
 		u.imageCancel = nil
@@ -245,8 +265,12 @@ func (u *terminalUI) acceptImage() bool {
 	select {
 	case result := <-u.imageReady:
 		delete(u.imageWait, result.url)
-		u.imageCache[result.url] = result.rows
-		u.imageGraphics[result.url] = result.graphics
+		if len(result.graphics) == 0 {
+			u.imageFailed[result.url] = time.Now().Add(30 * time.Second)
+		} else {
+			u.imageCache[result.url] = result.rows
+			u.imageGraphics[result.url] = result.graphics
+		}
 		return result.url == u.activeImage
 	default:
 		return false
@@ -254,7 +278,7 @@ func (u *terminalUI) acceptImage() bool {
 }
 
 func downloadPoster(ctx context.Context, detailURL string, siteClient *http.Client, width, height, x, y int, kittenPath string, kittenID uint32) posterRender {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	if siteClient == nil || kittenPath == "" {
 		return posterRender{}
@@ -263,12 +287,12 @@ func downloadPoster(ctx context.Context, detailURL string, siteClient *http.Clie
 	if cover == "" {
 		return posterRender{}
 	}
-	data := fetchPosterBytes(ctx, cover)
+	data := fetchPosterBytes(ctx, siteClient, cover, detailURL)
 	if len(data) == 0 {
 		return posterRender{}
 	}
 	config, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || config.Width < 400 || config.Height < 600 || config.Width > 10000 || config.Height > 10000 || int64(config.Width)*int64(config.Height) > 20_000_000 {
+	if err != nil || config.Width < 400 || config.Height < 550 || config.Width > 10000 || config.Height > 10000 || int64(config.Width)*int64(config.Height) > 20_000_000 {
 		return posterRender{}
 	}
 	graphics := kittenPoster(ctx, kittenPath, data, width, height, x, y, kittenID)
@@ -278,16 +302,17 @@ func downloadPoster(ctx context.Context, detailURL string, siteClient *http.Clie
 	return posterRender{rows: make([]string, height+1), graphics: graphics}
 }
 
-func fetchPosterBytes(ctx context.Context, rawURL string) []byte {
+func fetchPosterBytes(ctx context.Context, client *http.Client, rawURL, detailURL string) []byte {
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
 		return nil
 	}
-	client := &http.Client{Timeout: 8 * time.Second}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil
 	}
+	req.Header.Set("User-Agent", previewUserAgent)
+	req.Header.Set("Referer", detailURL)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil
@@ -296,8 +321,8 @@ func fetchPosterBytes(ctx context.Context, rawURL string) []byte {
 	if resp.StatusCode != http.StatusOK {
 		return nil
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, (3<<20)+1))
-	if err != nil || len(data) > 3<<20 {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, (12<<20)+1))
+	if err != nil || len(data) > 12<<20 {
 		return nil
 	}
 	return data
