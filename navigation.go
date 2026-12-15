@@ -443,8 +443,10 @@ func (a *app) chooseTranslation() error {
 }
 
 func (a *app) loadTranslation(translation *hdrezka.Translation) bool {
-	a.ui.loading("Загружаю сезоны и серии…")
-	episodes, err := translation.GetEpisodes()
+	a.ui.loading("Открываю озвучку…")
+	episodes, err := resolveContentEpisodes(a.video.Type, translation.GetEpisodes, func() (*hdrezka.Stream, error) {
+		return translation.GetStream()
+	})
 	if err != nil {
 		a.ui.notice = "Не удалось получить серии: " + err.Error()
 		return false
